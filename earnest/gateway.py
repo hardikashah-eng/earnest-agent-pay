@@ -308,7 +308,7 @@ class Gateway:
         req = SpendRequest.from_dict(json.loads(row["data"]))
         mandate = self.ledger.get_mandate(req.mandate_id)
         _, t = self.tier(row["user_id"], req.agent_id, mandate.task_type)
-        if approve and type(self.backend) is MockBackend:
+        if approve:
             spent = (self.ledger.mandate_spent_since(
                 mandate.id, (now - timedelta(days=max(1, mandate.standing["min_interval_days"]))).isoformat())
                 if mandate.standing else self.ledger.spent_on_mandate(mandate.id))
@@ -1216,12 +1216,6 @@ class Gateway:
         is judged on what was known the day before it. Read-only: nothing is recorded."""
         from collections import Counter
         from datetime import time as dtime
-        txs = self._card_txs(user_id, card)
-        if not txs:
-            raise ValidationError(f"no transactions for card {card!r}")
-        if days:
-            start = txs[-1].on - timedelta(days=days)
-            txs = [t for t in txs if t.on > start]
         profile = self.profile(user_id)
         alternative = None
         if candidate is not None:
@@ -1235,6 +1229,12 @@ class Gateway:
             if "hard_rules" in candidate and not isinstance(candidate["hard_rules"], list):
                 raise ValidationError("candidate hard_rules must be a list")
             alternative = Profile.from_dict({**profile.to_dict(), **candidate})
+        txs = self._card_txs(user_id, card)
+        if not txs:
+            raise ValidationError(f"no transactions for card {card!r}")
+        if days:
+            start = txs[-1].on - timedelta(days=days)
+            txs = [t for t in txs if t.on > start]
         t = self.tier(user_id, agent_id, task_type)[1] if agent_id else tier_for(0.0, self.tiers)
         mandate = Mandate(id="shadow_replay", user_id=user_id, intent=f"everyday spending on {card}",
                           task_type=task_type, budget_max=1e12)

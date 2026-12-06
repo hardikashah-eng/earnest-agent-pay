@@ -10,6 +10,7 @@ from threading import Barrier
 from unittest.mock import patch
 
 from earnest import Gateway, ValidationError
+from earnest.backends.mock import MockBackend
 from earnest.calibration import value_calibration
 from earnest.cli import main
 from earnest.insights import TransactionStore
@@ -58,6 +59,34 @@ class ReviewControls(unittest.TestCase):
             self.assertEqual("\n".join(gw.ledger.db.iterdump()), before)
             with self.assertRaises(ValidationError):
                 gw.shadow_replay("u", CARD, candidate={"autonomy": float("nan")})
+
+    def test_preview_rejects_unknown_hard_rule_names(self):
+        gw = Gateway(clock=lambda: NOW)
+        seed(gw, 100)
+        for rules in (["no_new_merchant"], ["no_new_merchants", "no_internationl"]):
+            with self.subTest(rules=rules), self.assertRaisesRegex(ValidationError, "hard_rules has unknown values"):
+                gw.shadow_replay("u", CARD, candidate={"hard_rules": rules})
+        TransactionStore(gw.ledger.db).add("u", [tx(1, NOW.date(), amount=10.0)], "manual", CARD)
+        with self.assertRaisesRegex(ValidationError, "no_new_merchant"):
+            gw.shadow_replay("u", CARD, candidate={"hard_rules": ["no_new_merchant"]})
+        self.assertTrue(gw.shadow_replay("u", CARD, candidate={"hard_rules": []})["preview_only"])
+
+    def test_non_mock_approval_rechecks_remaining_mandate_budget(self):
+        class SimulatedProvider(MockBackend):
+            name = "simulated-provider"
+
+        backend = SimulatedProvider()  # Different backend type; never contacts a payment service.
+        gw = Gateway(backend=backend, clock=lambda: NOW)
+        seed(gw, 30, "always")
+        first, second = [gw.request_spend(request()).request_id for _ in range(2)]
+        self.assertEqual(gw.resolve(first, approve=True).status, "approved")
+        with self.assertRaisesRegex(ValidationError, "remaining mandate budget"):
+            gw.resolve(second, approve=True)
+        self.assertEqual(gw.ledger.get_request(second)["status"], "escalated")
+        self.assertFalse(gw.ledger.approvals(second))
+        self.assertEqual(len(backend.cards), 1)
+        self.assertEqual(gw.ledger.spent_on_mandate("m1"), 20)
+        self.assertEqual(gw.resolve(second, approve=False).status, "denied")
 
     def test_chronological_calibration_excludes_late_reviews_and_hides_thin_scores(self):
         def row(day, review, category="home", forecast=8, actual=6):
