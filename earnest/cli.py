@@ -220,7 +220,7 @@ def _shadow_cmd(args, ap, gw: Gateway) -> int:
         ap.error(f"shadow {a} needs --user")
     if a in ("start", "report", "live") and not args.agent:
         ap.error(f"shadow {a} needs --agent")
-    if a in ("start", "profile", "replay") and not args.card:
+    if a in ("start", "profile", "replay", "preview") and not args.card:
         ap.error(f"shadow {a} needs --card (see `earnest shadow cards`)")
     if a == "start":
         _print(gw.start_shadow(args.user, args.agent, args.card))
@@ -230,6 +230,13 @@ def _shadow_cmd(args, ap, gw: Gateway) -> int:
         _print(gw.card_profile(args.user, args.card))
     elif a == "replay":
         _print(gw.shadow_replay(args.user, args.card, args.task, args.agent, args.days))
+    elif a == "preview":
+        if not args.candidate:
+            ap.error("shadow preview needs --candidate /path/to/profile-overrides.json")
+        candidate = _load(args.candidate)
+        if not isinstance(candidate, dict):
+            ap.error("shadow preview candidate must be a JSON object")
+        _print(gw.shadow_replay(args.user, args.card, args.task, args.agent, args.days, candidate=candidate))
     elif a == "pending":
         _print(gw.shadow_pending(args.user) or "nothing to review")
     elif a == "match":
@@ -352,6 +359,10 @@ def _eval_cmd(args, ap, gw: Gateway) -> int:
         _print(gw.purchase_eval(args.id or ap.error("eval show needs a request id")))
     elif a == "review":
         _print(gw.review_purchase(args.id or ap.error("eval review needs a request id"), _eval_inputs(args)))
+    elif a == "calibration":
+        if not (args.user and args.agent and args.cutoff):
+            ap.error("eval calibration needs --user, --agent and --cutoff")
+        _print(gw.value_calibration(args.user, args.agent, args.cutoff, args.as_of, args.min_cohort))
     elif a == "agent":
         if not (args.user and args.agent):
             ap.error("eval agent needs --user and --agent")
@@ -514,7 +525,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--days", type=int, default=30, help="statement period")
     p.add_argument("--json", action="store_true", help="statement: full entries")
     p = sub.add_parser("shadow", help="read-only shadow mode: an agent learns from one card, spends nothing")
-    p.add_argument("action", choices=["start", "cards", "profile", "replay", "pending", "review", "match",
+    p.add_argument("action", choices=["start", "cards", "profile", "replay", "preview", "pending", "review", "match",
                                       "report", "live"])
     p.add_argument("id", nargs="?", help="review: request id")
     p.add_argument("answer", nargs="?", choices=["yes", "no"], help="review: would you have let it buy this?")
@@ -522,7 +533,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--agent")
     p.add_argument("--card", help="the card label used at import, e.g. 'Visa 4417'")
     p.add_argument("--task", default="shopping", help="replay: task type for the tier")
-    p.add_argument("--days", type=int, default=90, help="replay: how far back")
+    p.add_argument("--days", type=int, default=90, help="replay/preview: how far back")
+    p.add_argument("--candidate", help="preview: JSON file of proposed profile rule changes")
     p.add_argument("--allowance", type=float, help="live: open an agent account with this allowance")
 
     p = sub.add_parser("gifts", help="gift concierge: people, dates, budgets, and a gift ready before each one")
@@ -560,7 +572,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--option", type=int, help="approve: pick this shortlisted option instead")
 
     p = sub.add_parser("eval", help="score purchases on your rubric: price, time saved, utility, added value")
-    p.add_argument("action", choices=["policy", "score", "show", "review", "agent"])
+    p.add_argument("action", choices=["policy", "score", "show", "review", "agent", "calibration"])
     p.add_argument("id", nargs="?", help="show / review: request id")
     p.add_argument("--user")
     p.add_argument("--agent")
@@ -583,6 +595,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--added-value", type=float, help="other value over a year, in dollars")
     p.add_argument("--score", action="append", help="direct 1-10 score, e.g. --score utility=7")
     p.add_argument("--days", type=int, default=365, help="agent: period")
+    p.add_argument("--cutoff", help="calibration: ISO 8601 time between fit and held-out purchases")
+    p.add_argument("--as-of", help="calibration: exclude reviews at or after this ISO 8601 time")
+    p.add_argument("--min-cohort", type=int, default=10, help="calibration: minimum matched pairs on each side")
     p.add_argument("--json", action="store_true", help="agent: full report")
 
     # --- spending insights ---
@@ -615,7 +630,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     from .approvals import notifier_from_env
-    gw = Gateway(Ledger(args.db), backend=_backend_from_env(), notifier=notifier_from_env(),
+    offline_report = (args.cmd == "shadow" and args.action == "preview") or (
+        args.cmd == "eval" and args.action == "calibration")
+    gw = Gateway(Ledger(args.db), backend=None if offline_report else _backend_from_env(),
+                 notifier=None if offline_report else notifier_from_env(),
                  approval_url=os.environ.get("EARNEST_APPROVAL_URL"))
     try:
         if args.cmd == "profile":

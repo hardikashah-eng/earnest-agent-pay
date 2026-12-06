@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import date, datetime, timedelta, timezone
+from functools import wraps
 from typing import Callable
 
 from . import ap2
@@ -28,6 +29,16 @@ from .tiers import DEFAULT_TIERS, Tier, tier_for
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _mock_atomic(method):
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        if type(self.backend) is not MockBackend:
+            return method(self, *args, **kwargs)
+        with self.ledger.mock_reservation():
+            return method(self, *args, **kwargs)
+    return guarded
 
 
 class Gateway:
@@ -176,6 +187,14 @@ class Gateway:
     # --- agent side ---
     def request_spend(self, request: SpendRequest | dict) -> Decision:
         req = request if isinstance(request, SpendRequest) else SpendRequest.from_dict(request)
+        decision = self._request_spend(req)
+        # Approval links should not be delivered before the request is committed.
+        if decision.status == "escalated" and self.notifier is not None:
+            self._notify(decision.request_id, req, decision)
+        return decision
+
+    @_mock_atomic
+    def _request_spend(self, req: SpendRequest) -> Decision:
         now = self.clock()
         request_id = "req_" + uuid.uuid4().hex[:12]
 
@@ -255,9 +274,6 @@ class Gateway:
                                 decision.status, decision.to_dict(), now)
         self._store_eval(request_id, evaluation, now)
 
-        if decision.status == "escalated" and self.notifier is not None:
-            self._notify(request_id, req, decision)
-
         key = (mandate.user_id, req.agent_id, mandate.task_type)
         if verdict.violation:
             self.ledger.add_points(*key, "violation", VIOLATION, request_id, now)
@@ -278,6 +294,7 @@ class Gateway:
                  "confidence": json.loads(r["decision"]).get("confidence")}
                 for r in self.ledger.pending(user_id)]
 
+    @_mock_atomic
     def resolve(self, request_id: str, approve: bool, approver: str | None = None) -> Decision:
         """Approve or deny an escalated request. In a household, `approver` must be an adult; a
         child's request needs an adult other than the child, and purchases over the household's
@@ -291,6 +308,12 @@ class Gateway:
         req = SpendRequest.from_dict(json.loads(row["data"]))
         mandate = self.ledger.get_mandate(req.mandate_id)
         _, t = self.tier(row["user_id"], req.agent_id, mandate.task_type)
+        if approve and type(self.backend) is MockBackend:
+            spent = (self.ledger.mandate_spent_since(
+                mandate.id, (now - timedelta(days=max(1, mandate.standing["min_interval_days"]))).isoformat())
+                if mandate.standing else self.ledger.spent_on_mandate(mandate.id))
+            if spent + req.amount > mandate.budget_max + 1e-9:
+                raise ValidationError("approval would exceed the remaining mandate budget")
         prior = [r for r in json.loads(row["decision"])["reasons"] if r != "awaiting_second_approval"]
         funding = self._funding_for_approval(row["user_id"], req) if approve else None
         approver = approver or row["user_id"]
@@ -329,6 +352,7 @@ class Gateway:
         self._sync_gift_plan(request_id, decision)
         return decision
 
+    @_mock_atomic
     def report_outcome(self, outcome: Outcome | dict) -> list[dict]:
         """The user's verdict on a completed purchase. Returns the score events it produced."""
         o = outcome if isinstance(outcome, Outcome) else Outcome.from_dict(outcome)
@@ -712,6 +736,7 @@ class Gateway:
             self.ledger.add_points(*key, "item_verified", ITEM_VERIFIED, request_id, now)
         return {"request_id": request_id, "status": status, "detail": detail}
 
+    @_mock_atomic
     def authorize_charge(self, credential_id: str, amount: float, merchant: str,
                          line_items: list[dict] | None = None) -> dict:
         """A merchant charges an issued credential, optionally with cart line items.
@@ -1186,7 +1211,7 @@ class Gateway:
         return out
 
     def shadow_replay(self, user_id: str, card: str, task_type: str = "shopping", agent_id: str | None = None,
-                      days: int | None = 90) -> dict:
+                      days: int | None = 90, *, candidate: dict | None = None) -> dict:
         """If an agent had made this card's purchases, what would earnest have done? Each purchase
         is judged on what was known the day before it. Read-only: nothing is recorded."""
         from collections import Counter
@@ -1198,6 +1223,18 @@ class Gateway:
             start = txs[-1].on - timedelta(days=days)
             txs = [t for t in txs if t.on > start]
         profile = self.profile(user_id)
+        alternative = None
+        if candidate is not None:
+            supported = {"autonomy", "novelty", "min_confidence", "price_sensitivity", "hard_rules"}
+            if not isinstance(candidate, dict) or not candidate or set(candidate) - supported:
+                raise ValidationError("candidate must change only: " + ", ".join(sorted(supported)))
+            from math import isfinite
+            if any(key != "hard_rules" and (isinstance(value, bool) or not isinstance(value, (int, float))
+                                            or not isfinite(value)) for key, value in candidate.items()):
+                raise ValidationError("candidate thresholds must be finite numbers")
+            if "hard_rules" in candidate and not isinstance(candidate["hard_rules"], list):
+                raise ValidationError("candidate hard_rules must be a list")
+            alternative = Profile.from_dict({**profile.to_dict(), **candidate})
         t = self.tier(user_id, agent_id, task_type)[1] if agent_id else tier_for(0.0, self.tiers)
         mandate = Mandate(id="shadow_replay", user_id=user_id, intent=f"everyday spending on {card}",
                           task_type=task_type, budget_max=1e12)
@@ -1205,17 +1242,20 @@ class Gateway:
         reasons = Counter()
         others = [x for x in self.tiers if x.min_score is not None]
         auto_by_tier = Counter()
+        transitions = Counter()
         for tx in txs:
             check, hist, known, conf = self.assess(user_id, tx.merchant, amount=tx.amount, category=tx.category,
                                                    mandate=mandate, as_of=tx.on, spent=0.0)
             req = SpendRequest(agent_id or "replay", mandate.id, tx.amount, tx.merchant, tx.category, "replay")
 
-            def judge(tier: Tier):
-                return decide(req, mandate, profile, tier, spent=0.0, is_new_merchant=not known,
+            def judge(tier: Tier, policy: Profile = profile):
+                return decide(req, mandate, policy, tier, spent=0.0, is_new_merchant=not known,
                               now=datetime.combine(tx.on, dtime(12), tzinfo=timezone.utc), merchant=check,
                               history=hist, high_risk_category=self.merchants.high_risk_category(tx.category),
                               confidence=conf)
             v = judge(t)
+            if alternative is not None:
+                transitions[v.status, judge(t, alternative).status] += 1
             results[v.status].append({"date": tx.on.isoformat(), "merchant": tx.merchant, "amount": tx.amount,
                                       "reasons": v.reasons})
             if v.status != "approved":
@@ -1223,8 +1263,15 @@ class Gateway:
             for other in others:
                 auto_by_tier[other.name] += (v if other == t else judge(other)).status == "approved"
         n = len(txs)
+        if alternative is not None:
+            modes = tuple(results)
+            return {"purchases": n, "tier": t.name, "preview_only": True,
+                    "baseline": {a: len(results[a]) for a in modes},
+                    "candidate": {b: sum(transitions[a, b] for a in modes) for b in modes},
+                    "transitions": {a: {b: transitions[a, b] for b in modes} for a in modes},
+                    "caveat": "Historical purchases, current tier and other current configuration; not a forecast."}
         return {"card": card, "agent_id": agent_id, "tier": t.name, "purchases": n,
-                "automatic_by_tier": {x.name: round(auto_by_tier[x.name] / n, 2) for x in reversed(others)},
+                "automatic_by_tier": {x.name: round(auto_by_tier[x.name] / n, 2) if n else None for x in reversed(others)},
                 "would_go_through": len(results["approved"]), "would_ask_you": len(results["escalated"]),
                 "would_block": len(results["denied"]),
                 "share_automatic": round(len(results["approved"]) / n, 2) if n else None,
@@ -1886,6 +1933,12 @@ class Gateway:
                 events.append({"kind": "eval_calibrated", "points": EVAL_CALIBRATED})
         out["trust_events"] = events
         return out
+
+    def value_calibration(self, user_id: str, agent_id: str, cutoff: str,
+                          as_of: str | None = None, min_cohort: int = 10) -> dict:
+        from .calibration import value_calibration
+        return value_calibration(self.ledger.calibration_rows(user_id, agent_id), cutoff,
+                                 as_of or self.clock().isoformat(), min_cohort)
 
     def agent_eval(self, user_id: str, agent_id: str, days: int = 365) -> dict:
         """How good the agent's purchasing decisions are: its purchases on your rubric, how many met

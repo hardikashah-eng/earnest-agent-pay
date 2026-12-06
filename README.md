@@ -365,3 +365,28 @@ docs/SCOPE.md      scope and roadmap
 ## License
 
 [Apache-2.0](LICENSE)
+
+### Check a rule change and forecast quality without spending
+
+Compare current profile decisions with a candidate on the same previously
+imported statement transactions. Save only the desired policy overrides in
+`candidate.json` (for example `{"hard_rules":["no_new_merchants"]}`).
+
+```sh
+earnest --db demo.db shadow preview --user demo --card demo-card --candidate candidate.json
+earnest --db demo.db eval calibration --user demo --agent shopper --cutoff 2026-10-01T00:00:00+00:00
+```
+
+The preview gives the approval/escalation/denial transition matrix. It uses
+today's tier and other configuration, along with date-filtered purchase
+history; it is neither a historical audit nor a forecast. Both commands
+leave purchase and trust records untouched and don't invoke a real provider
+or notifier. Calibration fits mean error per category only on reviews
+available before the cutoff, then compares raw and adjusted error on later
+reviewed purchases. It shows review coverage, hides metrics for small
+cohorts, and never applies the adjustment to decisions.
+
+Mock purchases reserve mandate capacity as part of an SQLite write
+transaction, and a second approval rechecks remaining capacity. This protects
+mock clients sharing the same DB file; it is not a guarantee about payment
+processor authorization, settlement, or multi-system transactions.
