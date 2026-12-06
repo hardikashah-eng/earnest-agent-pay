@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime
+from threading import RLock
 
 from .merchants import merchant_keys
 from .models import Mandate, Outcome, Profile, SpendRequest
@@ -131,13 +133,43 @@ CREATE TABLE IF NOT EXISTS shadow_matches (
 """
 
 
+class _LedgerConnection(sqlite3.Connection):
+    """Keep existing helper context managers from committing an outer mock transaction."""
+
+    managed = False
+
+    def __exit__(self, *args):
+        if self.managed:
+            return False
+        return super().__exit__(*args)
+
+
 class Ledger:
     def __init__(self, path: str = ":memory:"):
         # `earnest serve` uses worker threads; it serializes access with a lock
-        self.db = sqlite3.connect(path, check_same_thread=False)
+        self._write_lock = RLock()
+        self.db = sqlite3.connect(path, check_same_thread=False, factory=_LedgerConnection)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
         self._migrate()
+
+    @contextmanager
+    def mock_reservation(self):
+        """Serialize budget reads and mock reservations across ledger connections."""
+        with self._write_lock:
+            if self.db.managed:
+                yield
+                return
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.managed = True
+            try:
+                yield
+                self.db.commit()
+            except BaseException:
+                self.db.rollback()
+                raise
+            finally:
+                self.db.managed = False
 
     def _migrate(self) -> None:
         """Add columns that newer versions expect to databases made by older ones."""
@@ -716,6 +748,20 @@ class Ledger:
     def get_evals(self, request_id: str) -> dict[str, dict]:
         return {r["kind"]: json.loads(r["data"]) for r in self.db.execute(
             "SELECT kind, data FROM evaluations WHERE request_id = ?", (request_id,))}
+
+    def calibration_rows(self, user_id: str, agent_id: str) -> list[dict]:
+        """Return only category and timestamped scores for the calibration report."""
+        rows = self.db.execute(
+            "SELECT r.data AS req, r.created_at, e.data AS forecast, e.at AS estimated, "
+            "v.data AS review, v.at AS reviewed FROM requests r "
+            "LEFT JOIN evaluations e ON e.request_id = r.id AND e.kind = 'estimate' "
+            "LEFT JOIN evaluations v ON v.request_id = r.id AND v.kind = 'review' "
+            "WHERE r.user_id = ? AND r.agent_id = ? AND r.status = 'approved'",
+            (user_id, agent_id))
+        return [{"category": json.loads(r["req"]).get("category"), "purchased_at": r["created_at"],
+                 "forecast": json.loads(r["forecast"]).get("total") if r["forecast"] else None,
+                 "review": json.loads(r["review"]).get("total") if r["review"] else None,
+                 "forecast_at": r["estimated"], "reviewed_at": r["reviewed"]} for r in rows]
 
     # --- shadow mode (spec section 3j) ---
     def put_shadow(self, user_id: str, agent_id: str, card: str, at: datetime) -> None:
