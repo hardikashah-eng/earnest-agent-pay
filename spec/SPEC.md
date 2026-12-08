@@ -389,3 +389,21 @@ Design notes:
 ## 5. Out of scope for v0.1
 
 Real money, live card issuing, cross-user reputation, LLM-generated mandates, learning the profile from behavior. See [docs/SCOPE.md](../docs/SCOPE.md).
+
+### Mock approval evidence and headroom
+
+A spend request can include a mock-only `receipt_breakdown`: non-negative integer
+`item_cents`, `tax_cents`, `shipping_cents` and `discount_cents`. The requested
+amount must equal item plus tax and shipping minus discount exactly. A mismatch
+is denied before the gateway issues a test credential. Omitted breakdowns follow
+the existing behavior. This is a checkout estimate, not a merchant receipt.
+
+Decision JSON retains its original `reasons` array and adds `reason_details`
+with a stable `code` and plain-language `message` per reason. Pending approval
+rows show the same breakdown and reason details.
+
+`earnest mandate-projection --user USER --mandate ID` and the MCP
+`get_mandate_projection` tool show mock-only hypothetical headroom after all
+pending approvals. Approved and pending amounts are separate; this is not a
+reservation or a settlement balance. Declining a pending item changes the
+projection but does not change the approved amount.

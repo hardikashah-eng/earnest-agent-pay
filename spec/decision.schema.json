@@ -12,7 +12,22 @@
       "description": "shadow: the agent is in read-only shadow mode (SPEC.md 3j); `shadow.would_be` is the real decision and nothing is paid."
     },
     "reasons": { "type": "array", "items": { "type": "string" } },
-    "tier": { "type": "string", "enum": ["restricted", "new", "established", "trusted"] },
+    "tier": { "type": "string", "enum": ["restricted", "new", "established", "trusted", "n/a"] },
+    "reason_details": {
+      "type": "array",
+      "description": "Stable code and human-readable message for each legacy reason.",
+      "items": {
+        "type": "object",
+        "required": ["code", "message"],
+        "properties": {
+          "code": { "type": "string" },
+          "message": { "type": "string" }
+        }
+      }
+    },
+    "receipt_breakdown": {
+      "$ref": "spend_request.schema.json#/properties/receipt_breakdown"
+    },
     "credential": {
       "type": "object",
       "description": "Present only when approved. A scoped, expiring payment credential.",

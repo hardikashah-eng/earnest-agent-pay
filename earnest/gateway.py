@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Callable
 
 from . import ap2
+from .approval_evidence import reason_details
 from .accounts import ALLOWANCE, BAD_EVENTS, Funding, effective_ceiling, pick_funding, raise_offer, usable_for
 from .accounts import ceiling as tier_ceiling
 from .approvals import ApprovalMessage, make_token, read_token
@@ -19,7 +20,7 @@ from .market import MAX_AGE_DAYS, PriceQuote, market_signals, market_view
 from .history import Interest, PastPurchase, item_tokens, summarize
 from .ledger import Ledger
 from .merchants import MerchantRegistry
-from .models import Decision, Mandate, Outcome, Profile, SpendRequest, ValidationError
+from .models import Decision, Mandate, Outcome, Profile, SpendRequest, ValidationError, receipt_breakdown, receipt_matches
 from .rules import decide
 from .scoring import ASKED_FIRST, ITEM_VERIFIED, PURCHASE_APPROVED, VIOLATION, outcome_events
 from .verify import MISMATCH_SUSPENDS_DAYS, LineItem, OrderLine, reconcile
@@ -173,6 +174,24 @@ class Gateway:
         return self.assess(user_id, merchant, item=item, amount=amount, quantity=quantity,
                            category=category, mandate=mandate, product_id=normalize(product_id))[3]
 
+    def mandate_projection(self, user_id: str, mandate_id: str) -> dict:
+        """Read-only mock headroom, treating pending reviews as hypothetical approvals."""
+        mandate = self.ledger.get_mandate(mandate_id)
+        if mandate is None or mandate.user_id != user_id:
+            raise ValidationError("unknown mandate")
+        if not isinstance(self.backend, MockBackend):
+            raise ValidationError("mandate projection is mock-only")
+        since = ((self.clock() - timedelta(days=max(1, mandate.standing["min_interval_days"]))).isoformat()
+                 if mandate.standing else "0000-01-01")
+        approved = self.ledger.mandate_spent_since(mandate_id, since)
+        rows = [r for r in self.ledger.pending(user_id)
+                if r["mandate_id"] == mandate_id and r["created_at"] >= since]
+        pending = sum(r["amount"] for r in rows)
+        return {"mandate_id": mandate_id, "basis": "mock_approved_requests_not_settlement",
+                "currency": mandate.currency, "budget_max": mandate.budget_max,
+                "approved_amount": round(approved, 2), "pending_amount": round(pending, 2),
+                "pending_count": len(rows), "remaining_after_pending": round(mandate.budget_max - approved - pending, 2)}
+
     # --- agent side ---
     def request_spend(self, request: SpendRequest | dict) -> Decision:
         req = request if isinstance(request, SpendRequest) else SpendRequest.from_dict(request)
@@ -185,6 +204,18 @@ class Gateway:
             decision = Decision(request_id, "denied", ["unknown_mandate"], "n/a")
             self.ledger.add_request(request_id, "unknown", None, req, "denied", decision.to_dict(), now)
             return decision
+
+        receipt = receipt_breakdown(req.receipt_breakdown)
+        if receipt is not None:
+            issue = None
+            if not isinstance(self.backend, MockBackend):
+                issue = "receipt_mock_only"
+            elif not receipt_matches(receipt, req.amount):
+                issue = "receipt_total_mismatch"
+            if issue:
+                denied = Decision(request_id, "denied", [issue], "n/a", receipt_breakdown=receipt)
+                self.ledger.add_request(request_id, mandate.user_id, mandate.task_type, req, "denied", denied.to_dict(), now)
+                return denied
 
         profile = self.profile(mandate.user_id)
         score, t = self.tier(mandate.user_id, req.agent_id, mandate.task_type)
@@ -240,14 +271,14 @@ class Gateway:
             # read-only: the real decision, but no credential, no money, no points, no notification
             decision = Decision(request_id, "shadow", ["shadow_mode", *verdict.reasons], t.name, confidence=conf,
                                 shadow={"would_be": verdict.status, "card": shadow_card,
-                                        "violation": verdict.violation}, evaluation=summary)
+                                        "violation": verdict.violation}, evaluation=summary, receipt_breakdown=receipt)
             self.ledger.add_request(request_id, mandate.user_id, mandate.task_type, req, "shadow",
                                     decision.to_dict(), now)
             self._store_eval(request_id, evaluation, now)
             return decision
 
         decision = Decision(request_id, verdict.status, verdict.reasons, t.name, confidence=conf,
-                            evaluation=summary)
+                            evaluation=summary, receipt_breakdown=receipt)
         if verdict.status == "approved":
             self._pay(decision, req, mandate, profile, t, now, request_id, funding)
 
@@ -270,13 +301,17 @@ class Gateway:
 
     # --- user side ---
     def pending(self, user_id: str) -> list[dict]:
-        return [{"request_id": r["id"], "agent_id": r["agent_id"], "mandate_id": r["mandate_id"],
-                 "merchant": r["merchant"], "amount": r["amount"],
-                 "reasons": json.loads(r["decision"])["reasons"],
-                 "reason_given": json.loads(r["data"])["reason"],
-                 "item": json.loads(r["data"]).get("item"),
-                 "confidence": json.loads(r["decision"]).get("confidence")}
-                for r in self.ledger.pending(user_id)]
+        pending = []
+        for row in self.ledger.pending(user_id):
+            request, decision = json.loads(row["data"]), json.loads(row["decision"])
+            entry = {"request_id": row["id"], "agent_id": row["agent_id"], "mandate_id": row["mandate_id"],
+                     "merchant": row["merchant"], "amount": row["amount"], "reasons": decision["reasons"],
+                     "reason_details": reason_details(decision["reasons"]), "reason_given": request["reason"],
+                     "item": request.get("item"), "confidence": decision.get("confidence")}
+            if request.get("receipt_breakdown") is not None:
+                entry["receipt_breakdown"] = request["receipt_breakdown"]
+            pending.append(entry)
+        return pending
 
     def resolve(self, request_id: str, approve: bool, approver: str | None = None) -> Decision:
         """Approve or deny an escalated request. In a household, `approver` must be an adult; a
@@ -292,6 +327,9 @@ class Gateway:
         mandate = self.ledger.get_mandate(req.mandate_id)
         _, t = self.tier(row["user_id"], req.agent_id, mandate.task_type)
         prior = [r for r in json.loads(row["decision"])["reasons"] if r != "awaiting_second_approval"]
+        if approve and req.receipt_breakdown is not None and (
+                not isinstance(self.backend, MockBackend) or not receipt_matches(req.receipt_breakdown, req.amount)):
+            raise ValidationError("receipt breakdown cannot be approved by this backend or does not add up")
         funding = self._funding_for_approval(row["user_id"], req) if approve else None
         approver = approver or row["user_id"]
         house = self.ledger.household_for(row["user_id"])
@@ -305,7 +343,8 @@ class Gateway:
             got = {a["approver"] for a in self.ledger.approvals(request_id)}
             if len(got) < house.approvals_needed(row["user_id"], req.amount):
                 waiting = Decision(request_id, "escalated", [*prior, "awaiting_second_approval"], t.name,
-                                   confidence=json.loads(row["decision"]).get("confidence"))
+                                   confidence=json.loads(row["decision"]).get("confidence"),
+                                   receipt_breakdown=req.receipt_breakdown)
                 self.ledger.update_request(request_id, "escalated", waiting.to_dict())
                 return waiting
         elif approve:
@@ -313,7 +352,8 @@ class Gateway:
 
         if not approve:
             decision = Decision(request_id, "denied", [*prior, "user_denied"], t.name,
-                                confidence=json.loads(row["decision"]).get("confidence"))
+                                confidence=json.loads(row["decision"]).get("confidence"),
+                                   receipt_breakdown=req.receipt_breakdown)
             self.ledger.update_request(request_id, "denied", decision.to_dict())
             self._sync_gift_plan(request_id, decision)
             return decision
@@ -321,7 +361,8 @@ class Gateway:
         profile = self.profile(mandate.user_id)
         decision = Decision(request_id, "approved", [*prior, "user_approved"], t.name,
                             confidence=json.loads(row["decision"]).get("confidence"),
-                            evaluation=json.loads(row["decision"]).get("evaluation"))
+                            evaluation=json.loads(row["decision"]).get("evaluation"),
+                            receipt_breakdown=req.receipt_breakdown)
         self._pay(decision, req, mandate, profile, t, now, request_id, funding)
         self.ledger.update_request(request_id, "approved", decision.to_dict())
         self.ledger.add_points(mandate.user_id, req.agent_id, mandate.task_type,
