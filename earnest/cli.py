@@ -375,6 +375,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("profile", help="set a user profile from JSON").add_argument("file")
     sub.add_parser("mandate", help="add a mandate from JSON").add_argument("file")
     sub.add_parser("request", help="submit a spend request from JSON (simulates an agent)").add_argument("file")
+    p = sub.add_parser("mandate-projection", help="forecast mock mandate headroom after pending approvals")
+    p.add_argument("--user", required=True)
+    p.add_argument("--mandate", required=True)
     p = sub.add_parser("pending", help="list requests waiting for your approval")
     p.add_argument("--user", required=True)
     p.add_argument("--household", action="store_true", help="include your household's requests")
@@ -624,6 +627,8 @@ def main(argv: list[str] | None = None) -> int:
             _print(gw.add_mandate(_load(args.file)).to_dict())
         elif args.cmd == "request":
             _print(gw.request_spend(_load(args.file)).to_dict())
+        elif args.cmd == "mandate-projection":
+            _print(gw.mandate_projection(args.user, args.mandate))
         elif args.cmd == "pending":
             _print(gw.pending_for(args.user) if args.household else gw.pending(args.user))
         elif args.cmd in ("approve", "deny"):

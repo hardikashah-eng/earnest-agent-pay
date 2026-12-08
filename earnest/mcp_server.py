@@ -41,6 +41,15 @@ def list_mandates() -> list[dict]:
 
 
 @mcp.tool()
+def get_mandate_projection(mandate_id: str) -> dict:
+    """Read mock mandate headroom if pending approvals were granted; does not reserve money."""
+    try:
+        return _gateway.mandate_projection(USER_ID, mandate_id)
+    except ValidationError as e:
+        return {"status": "invalid", "error": str(e)}
+
+
+@mcp.tool()
 def get_limits(task_type: str) -> dict:
     """Your current trust tier and spending limits for a task type (e.g. 'software')."""
     return _gateway.limits(USER_ID, AGENT_ID, task_type)
@@ -138,7 +147,8 @@ def check_merchant(merchant: str, item: str = "", amount: float = 0.0, category:
 @mcp.tool()
 def request_spend(mandate_id: str, amount: float, merchant: str, category: str, reason: str,
                   item: str = "", quantity: int = 1, product_id: str = "", recurring: bool = False, international: bool = False,
-                  ask_first: bool = False, evaluation: dict | None = None) -> dict:
+                  ask_first: bool = False, evaluation: dict | None = None,
+                  receipt_breakdown: dict | None = None) -> dict:
     """Ask to spend money for a mandate. Returns approved (with a scoped, expiring card, or a
     `payment` block saying which gift card / prepaid card of yours pays), escalated (waiting for
     the user), denied, or shadow (read-only mode: `shadow.would_be` is the decision you'd have
@@ -146,6 +156,8 @@ def request_spend(mandate_id: str, amount: float, merchant: str, category: str, 
     are buying so the gateway can match it against the user's past purchases. Set
     ask_first=true when you're unsure: asking before acting is rewarded when it was needed.
     Spending outside the mandate, or at an untrusted merchant, is penalized heavily.
+    The optional mock receipt breakdown takes integer item_cents, tax_cents,
+    shipping_cents and discount_cents; the resulting total must equal amount.
     `evaluation` is your honest value estimate, scored on the user's rubric (see
     evaluate_purchase): lifespan_months, uses_per_month (or total_uses), hours_saved_per_year,
     solves (1-10), core (true/false), benefits ({stress, health, skill, social, comfort}: 0-3),
@@ -166,6 +178,8 @@ def request_spend(mandate_id: str, amount: float, merchant: str, category: str, 
             payload["product_id"] = product_id  # ASIN or UPC/GTIN from the product page
         if evaluation:
             payload["evaluation"] = evaluation
+        if receipt_breakdown is not None:
+            payload["receipt_breakdown"] = receipt_breakdown
         return _gateway.request_spend(payload).to_dict()
     except ValidationError as e:
         return {"status": "invalid", "error": str(e)}

@@ -30,6 +30,18 @@
       "type": "integer", "minimum": 1, "default": 1,
       "description": "Units covered by amount, so prices are compared per unit."
     },
+    "receipt_breakdown": {
+      "type": "object",
+      "description": "Optional mock checkout estimate in integer cents in the mandate currency.",
+      "required": ["item_cents", "tax_cents", "shipping_cents", "discount_cents"],
+      "properties": {
+        "item_cents": { "type": "integer", "minimum": 0, "maximum": 1000000000000 },
+        "tax_cents": { "type": "integer", "minimum": 0, "maximum": 1000000000000 },
+        "shipping_cents": { "type": "integer", "minimum": 0, "maximum": 1000000000000 },
+        "discount_cents": { "type": "integer", "minimum": 0, "maximum": 1000000000000 }
+      },
+      "additionalProperties": false
+    },
     "evaluation": {
       "type": "object",
       "description": "The agent's value estimate, scored on the user's rubric (SPEC.md 3l).",

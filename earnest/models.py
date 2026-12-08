@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 
@@ -223,6 +224,25 @@ class Mandate:
         return out
 
 
+def receipt_breakdown(value: dict | None) -> dict | None:
+    """An optional test checkout estimate, in whole cents in the mandate currency."""
+    if value is None:
+        return None
+    fields = {"item_cents", "tax_cents", "shipping_cents", "discount_cents"}
+    _no_extra(value, fields, "receipt breakdown")
+    if set(value) != fields or any(type(value[key]) is not int or not 0 <= value[key] <= 10**12 for key in fields):
+        raise ValidationError("receipt breakdown needs four non-negative, bounded integer cent values")
+    return {key: value[key] for key in sorted(fields)}
+
+
+def receipt_matches(value: dict, amount: float) -> bool:
+    expected = value["item_cents"] + value["tax_cents"] + value["shipping_cents"] - value["discount_cents"]
+    try:
+        return expected > 0 and Decimal(str(amount)) * 100 == expected
+    except InvalidOperation:
+        return False
+
+
 @dataclass
 class SpendRequest:
     agent_id: str
@@ -238,6 +258,8 @@ class SpendRequest:
     quantity: int = 1        # units in `amount`, so prices compare per unit
     product_id: str | None = None  # ASIN / UPC / GTIN when the agent knows it (see products.py)
     evaluation: dict | None = None  # the agent's value estimate (lifespan, uses, hours saved...), see evaluation.py
+
+    receipt_breakdown: dict | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "SpendRequest":
@@ -259,10 +281,13 @@ class SpendRequest:
             quantity=_quantity(d),
             product_id=_product_id(d),
             evaluation=_evaluation(d.get("evaluation")),
+            receipt_breakdown=receipt_breakdown(d.get("receipt_breakdown")),
         )
 
     def to_dict(self) -> dict:
         out = {k: getattr(self, k) for k in self.__dataclass_fields__}
+        if out["receipt_breakdown"] is None:
+            del out["receipt_breakdown"]
         if out["evaluation"] is None:
             del out["evaluation"]
         if out["item"] is None:
@@ -346,9 +371,14 @@ class Decision:
     shadow: dict[str, Any] | None = None   # shadow mode: what the decision would have been (3j)
     evaluation: dict[str, Any] | None = None  # value score from the rubric (3l)
 
+    receipt_breakdown: dict | None = None
+
     def to_dict(self) -> dict:
+        from .approval_evidence import reason_details
         out: dict[str, Any] = {"request_id": self.request_id, "status": self.status,
-                               "reasons": self.reasons, "tier": self.tier}
+                               "reasons": self.reasons, "reason_details": reason_details(self.reasons), "tier": self.tier}
+        if self.receipt_breakdown is not None:
+            out["receipt_breakdown"] = self.receipt_breakdown
         if self.credential is not None:
             out["credential"] = self.credential.to_dict()
         if self.payment is not None:
