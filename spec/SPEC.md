@@ -407,3 +407,22 @@ rows show the same breakdown and reason details.
 pending approvals. Approved and pending amounts are separate; this is not a
 reservation or a settlement balance. Declining a pending item changes the
 projection but does not change the approved amount.
+
+### Mock forecast across windows and amount evidence
+
+The mock mandate projection includes all unresolved review requests, even if
+their creation timestamp is before a standing mandate's rolling window.
+`carried_pending_count` and `carried_pending_amount` identify the older subset;
+`remaining_after_pending` is conservative hypothetical headroom, not a
+reservation, policy change, or settlement.
+
+The read-only `mock-amount-evidence --user USER REQUEST_ID` CLI and
+`get_mock_amount_evidence` MCP tool separate the request estimate (mandate
+currency units) from the optional submitted checkout breakdown's total
+(integer cents). A missing breakdown yields a null reported total, and the
+mock ledger does not attest settlement: the settled amount is null even after
+approval. MCP exposes only the calling agent's own requests.
+
+Localize the text at the client by matching each `reason_details[].code`.
+Treat `reason_details[].message` as English fallback, not a lookup key; do not
+persist or translate dynamic rule parameters as identifiers.

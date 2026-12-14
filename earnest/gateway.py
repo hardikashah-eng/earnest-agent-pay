@@ -184,13 +184,33 @@ class Gateway:
         since = ((self.clock() - timedelta(days=max(1, mandate.standing["min_interval_days"]))).isoformat()
                  if mandate.standing else "0000-01-01")
         approved = self.ledger.mandate_spent_since(mandate_id, since)
-        rows = [r for r in self.ledger.pending(user_id)
-                if r["mandate_id"] == mandate_id and r["created_at"] >= since]
+        rows = [r for r in self.ledger.pending(user_id) if r["mandate_id"] == mandate_id]
+        carried = [r for r in rows if r["created_at"] < since]
         pending = sum(r["amount"] for r in rows)
         return {"mandate_id": mandate_id, "basis": "mock_approved_requests_not_settlement",
                 "currency": mandate.currency, "budget_max": mandate.budget_max,
                 "approved_amount": round(approved, 2), "pending_amount": round(pending, 2),
-                "pending_count": len(rows), "remaining_after_pending": round(mandate.budget_max - approved - pending, 2)}
+                "pending_count": len(rows), "carried_pending_count": len(carried),
+                "carried_pending_amount": round(sum(r["amount"] for r in carried), 2),
+                "remaining_after_pending": round(mandate.budget_max - approved - pending, 2)}
+
+    def mock_amount_evidence(self, user_id: str, request_id: str, *, agent_id: str | None = None) -> dict:
+        """Read request amounts without implying a payment has settled."""
+        if not isinstance(self.backend, MockBackend):
+            raise ValidationError("amount evidence is mock-only")
+        row = self.ledger.get_request(request_id)
+        if row is None or row["user_id"] != user_id or (agent_id is not None and row["agent_id"] != agent_id):
+            raise ValidationError("unknown request")
+        mandate = self.ledger.get_mandate(row["mandate_id"])
+        if mandate is None or mandate.user_id != user_id:
+            raise ValidationError("unknown request")
+        supplied = json.loads(row["data"]).get("receipt_breakdown")
+        reported = (supplied["item_cents"] + supplied["tax_cents"] + supplied["shipping_cents"]
+                    - supplied["discount_cents"]) if supplied is not None else None
+        return {"request_id": request_id, "currency": mandate.currency,
+                "request_state": row["status"], "estimate_amount": row["amount"],
+                "reported_checkout_cents": reported, "settled_amount": None,
+                "settlement_state": "not_observed"}
 
     # --- agent side ---
     def request_spend(self, request: SpendRequest | dict) -> Decision:
