@@ -378,6 +378,9 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("mandate-projection", help="forecast mock mandate headroom after pending approvals")
     p.add_argument("--user", required=True)
     p.add_argument("--mandate", required=True)
+    p = sub.add_parser("mock-amount-evidence", help="compare estimated and reported mock amounts")
+    p.add_argument("--user", required=True)
+    p.add_argument("request_id")
     p = sub.add_parser("pending", help="list requests waiting for your approval")
     p.add_argument("--user", required=True)
     p.add_argument("--household", action="store_true", help="include your household's requests")
@@ -629,6 +632,8 @@ def main(argv: list[str] | None = None) -> int:
             _print(gw.request_spend(_load(args.file)).to_dict())
         elif args.cmd == "mandate-projection":
             _print(gw.mandate_projection(args.user, args.mandate))
+        elif args.cmd == "mock-amount-evidence":
+            _print(gw.mock_amount_evidence(args.user, args.request_id))
         elif args.cmd == "pending":
             _print(gw.pending_for(args.user) if args.household else gw.pending(args.user))
         elif args.cmd in ("approve", "deny"):

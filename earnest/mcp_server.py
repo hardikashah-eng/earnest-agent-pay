@@ -50,6 +50,15 @@ def get_mandate_projection(mandate_id: str) -> dict:
 
 
 @mcp.tool()
+def get_mock_amount_evidence(request_id: str) -> dict:
+    """Compare estimated/reported amounts for your own mock request. Never claims settlement."""
+    try:
+        return _gateway.mock_amount_evidence(USER_ID, request_id, agent_id=AGENT_ID)
+    except ValidationError as e:
+        return {"status": "invalid", "error": str(e)}
+
+
+@mcp.tool()
 def get_limits(task_type: str) -> dict:
     """Your current trust tier and spending limits for a task type (e.g. 'software')."""
     return _gateway.limits(USER_ID, AGENT_ID, task_type)
