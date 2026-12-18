@@ -70,6 +70,12 @@ Next: a maintained blocklist feed connector, `OrderSource` connectors (retailer 
 - Opt-in shared merchant reputation with local differential privacy and k-anonymous feeds.
 - Next: bind records to an agent identity key (challenge-response, or an agent-identity protocol such as Visa TAP), and a hosted aggregator.
 
+## Selling (v0.4)
+
+- Done: photo-to-value (agent identifies, earnest prices from comps and buyback quotes), sell mandates with floors and one-tap approval, eBay listings with Best Offer auto-accept at the floor, buyback interface, copy-paste kits for platforms without APIs, cross-listing protection.
+- Done: shipping plans (package, packing, cheapest eligible service, ship-by, drop-off), Shippo labels with an agent spend cap, sale lifecycle and to-dos.
+- Next: real buyback vendor connectors; image hosting for eBay photos; tracking updates from carriers.
+
 ## Next (v0.2+)
 
 - Plain language to mandate: an LLM turns "find a surprise gift for my brother, into hiking, under $80" into a structured mandate.
