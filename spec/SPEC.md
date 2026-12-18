@@ -52,9 +52,11 @@ Checks run in this order. The first group **denies** the request and counts as a
 12. The user **rejected or disputed** the same or a similar item from this merchant before (section 3b).
 13. Merchant is new to this user and the tier doesn't allow new merchants (profile `novelty` ≥ 0.8 also allows them). A merchant counts as known if the user has bought there through earnest **or** it appears in their imported card statements. Verified and user-trusted merchants skip this check, but the `no_new_merchants` hard rule still applies to them.
 
-**Approve** otherwise: the backend issues a credential capped at `amount`, locked to the merchant, expiring after the tier's lifetime. It's single-use if the tier says so or if profile `privacy` ≥ 0.8.
+**Approve** otherwise: the backend issues a credential capped at `amount`, locked to the merchant, expiring after the tier's lifetime. It's single-use if the tier says so or if profile `privacy` ≥ 0.8. An agent with an **account** (3i) pays from it instead, and escalates when nothing in it covers the amount; a frozen account is denied (`account_frozen`, unscored). An agent in **shadow mode** (3j) gets the decision as `shadow.would_be` and nothing is paid.
 
 9b. Purchase confidence is below the profile's `min_confidence` (section 3c).
+
+9c. The value gate is on and the request has no value estimate, too little of one, a score below the threshold, or a negative net value for a larger purchase (section 3l).
 
 Unknown mandates are denied without touching any score.
 
@@ -158,6 +160,210 @@ A household groups users as `adult` or `child`:
 
 **Shared merchant reputation (opt-in).** A contribution holds per-merchant purchase and problem counts (item mismatch, rejected/disputed, never verified) with Laplace noise added locally (ε per count, default 1) under a one-time random id. An aggregator publishes merchants with ≥ 5 contributors. Imported feed entries with ≥ 10 contributors change decisions: an unknown merchant with problem rate ≥ 30% becomes **suspicious** (escalated); an unknown merchant with ≤ 5% over 50+ purchases gets authenticity 0.6; verified merchants only get a signal. The user's own lists still win.
 
+### 3i. Agent accounts
+
+An agent account caps the most an agent can ever spend, whatever happens. It belongs to one `(user, agent)` and holds money from three kinds of **funding source**:
+
+| Source | Pays with | Where | What enforces the cap |
+|---|---|---|---|
+| `allowance` | a single-use virtual card from the payment backend, as without an account | the approved merchant | earnest holds the amount from the allowance when it issues the card |
+| `gift_card` | the store gift card the user loaded into the **agent's own store account**; no card is issued | that store only | the store: the card can't spend more than its balance, or anywhere else |
+| `prepaid` | a prepaid Visa / Mastercard the user gave the agent | any store | the card's balance; earnest's rules are the only merchant check |
+
+earnest never holds money. The allowance is a limit on the user's own card program. Gift and prepaid cards stay with the store or issuer; earnest records only the last 4 digits and the balance, never a card number or code. The user tops up and adds cards. Agents can't, and agents still can't *buy* gift cards (a high-risk category, check 11).
+
+**Which source pays.** For an approved request, the first that covers the whole amount: a gift card for this merchant (the smallest balance that covers it), then the allowance, then a prepaid card (smallest first). The response carries a `payment` block (`method`, `funding_id`, `pay_with`, `amount`, `remaining`). If no source covers it, the request escalates with `account:insufficient_balance:<most any one source could pay here>`. Approving it then fails until the user tops up or adds a card, and nothing is recorded.
+
+**Allowance ceiling.** The allowance can hold at most `min(approved, tier ceiling)`. The tier ceiling is the highest per-purchase cap among the agent's tiers across task types (`new` $25, `established` $200, `trusted` $1,000; `new` if it has no score yet). `approved` defaults to the tier ceiling when the account is opened.
+- **Decreases are automatic.** When the tier falls, the ceiling falls, and any allowance above it is returned (entry `ceiling`).
+- **Increases need the user.** When the tier rises above `approved`, `earnest account offers` lists a raise and `earnest account raise` accepts it. Nothing rises on its own.
+- Top-ups beyond the ceiling are capped and say so. Gift and prepaid cards aren't capped, but tier caps and approval thresholds still apply to each purchase.
+
+**Refills.** An account can refill its allowance to `topup_to` every `topup_every_days` (`earnest account refill`, scheduled daily), never above the ceiling.
+
+**Freezing.** A violation, an item mismatch (3d) or a disputed outcome **freezes** the account and returns the allowance to the user (entry `sweep`). `earnest account freeze --user U` freezes every agent at once. A frozen account's requests are denied with `account_frozen`, unscored. Gift and prepaid cards can't be swept, so the freeze lists them for the user to take off the agent's store accounts. Only the user unfreezes.
+
+**Holds, releases and refunds.** An allowance purchase holds the full amount. When the card expires having spent less, `earnest account settle` releases the rest (with backends that report card spend; the mock backend does). `earnest account refund <request_id> [--amount]` credits a return to the source that paid. `earnest account set-balance` corrects a card's balance to what the store shows.
+
+**Statement.** `earnest account statement` gives a one-line summary ("shopper: $37.20 left, 3 purchase(s) in 30 days: all kept") and every entry: `topup`, `load`, `hold`, `spend`, `release`, `refund`, `adjust`, `ceiling`, `sweep`.
+
+### 3j. Shadow mode
+
+Shadow mode lets an agent prove itself before it spends anything, using one of the user's own cards.
+
+1. **Label a card's statements** at import: `earnest import FILE --user U --card "Visa 4417"` (or `sync --card`). Re-importing an unlabelled statement with `--card` labels the rows already stored.
+2. **Learn from the card** (`earnest shadow profile`): purchase count, monthly spend, purchase sizes (median, p75, p90), top merchants with typical and largest amounts, categories, and **regulars** (3+ purchases at a steady interval). It also gives **suggestions**: an approval threshold near p75, a monthly budget near the median month, a starting allowance near p90, known merchants and standing restocks. Nothing is applied; the user decides. The card's purchases also count as purchase history for confidence (3b), as all imported statements do.
+3. **Replay** (`earnest shadow replay`): for each of the card's purchases in a window, what earnest would have decided if an agent had requested it. Each purchase is judged only on what was known **the day before** it. Output: how many would have gone through automatically, asked, or been blocked, the top reasons, examples, and the automatic share at each tier (`new`, `established`, `trusted`). Nothing is recorded.
+4. **Shadow an agent** (`earnest shadow start --agent A --card C`; needs transactions for that card). The agent's spend requests get the full decision, recorded with status `shadow` and `shadow.would_be`. It gets **no credential, no payment from its account, no trust points from the decision, and no notifications**. A would-be violation costs nothing, but blocks graduation for 30 days.
+5. **Matches** (`earnest shadow match`): a proposal matches a later card purchase at the same merchant (canonical keys), within 15% or $2 of the amount, on the day of the proposal or up to 14 days after. Each card purchase matches at most one proposal. A match of a proposal earnest wouldn't have denied earns +1 point (`shadow_match`), **capped at 15 points in total** per task type, so shadow mode alone never reaches `established`.
+6. **Reviews** (`earnest shadow pending`, `earnest shadow review <id> yes|no`): would you have let it buy this? It agrees when earnest would have approved and you say yes, or would have denied and you say no. Would-be escalations count as `asked`, neither agreeing nor disagreeing.
+7. **Readiness** (`earnest shadow report`): ready with no would-be violations in the last 30 days and either 10+ reviews with 90%+ agreement, or 5+ matches. When ready, the report suggests `earnest shadow live --allowance X`, where X is the card's suggested starting allowance capped at the agent's tier ceiling. `live` ends shadow mode and opens (or tops up) an agent account, so the agent's first real spending is capped from day one.
+
+### 3k. Gift concierge
+
+earnest remembers the people you give gifts to and their dates. Before each date, a shopping agent finds options, earnest picks the one that fits best, and it's bought only with your approval, or within an authorization you gave for that person.
+
+**People** (`gifts add-person`, or `gifts import-people` from a CSV with `name, relationship, birthday, anniversary, likes, dislikes, budget, auto_buy_max`) have:
+- a relationship
+- an optional per-gift budget
+- sizes and notes
+- `auto_buy_max`: the most the agent may spend on them without asking
+- an address, shown to the agent only for an approved gift
+
+**Occasions** are yearly dates: `birthday`, `anniversary`, `holiday` or `other`, written `YYYY-MM-DD` or `MM-DD`. With the real year, earnest knows which birthday or anniversary it is. They come from you, the contacts CSV, or a calendar export (`gifts import-calendar file.ics`). From a calendar, earnest takes events whose title names a birthday or anniversary ("Sam's birthday", "Anniversary - Priya") and ignores other events. A recurring event's first year is taken as the real year; malformed dates are skipped.
+
+**Preferences** are `like`, `dislike` or `wish`, each with a source and weight:
+
+| Source | Weight | Meaning |
+|---|---|---|
+| `wishlist` | 1.0 | they asked for it |
+| `feedback` | 0.9 | how a past gift went |
+| `you` | 0.8 | you said so |
+| `conversation` | 0.6 | an agent heard it in your chats |
+| `social` | 0.5 | a public post or wishlist you pointed to |
+| `popular` | 0.3 | popular items, when nothing else is known |
+
+earnest never looks through anyone's accounts: preferences come only from you, your conversations, or links you share. Agents can add `conversation`, `wishlist` and `social` preferences, not `you`.
+
+**Policy** (`gifts policy`):
+- the shopping agent
+- `lead_days`, how far ahead to plan (default 14)
+- an annual gift budget
+- budgets by relationship, overriding the defaults (partner/spouse $150, parent $100, child and grandparent $75, sibling $60, friend $40, colleague $25, other $30)
+- `auto_buy`, the master switch for buying without asking (default off)
+
+**Plans.** `gifts plan` (run daily) opens a plan for each occasion inside the lead window, at most once per occasion per year. Plans not approved by the date are marked `missed`.
+
+A plan's budget, in order:
+1. The person's own budget, or the guidance for their relationship.
+2. ×1.5 for a milestone: birthdays 1, 13, 16, 18, 21 and every 10th; the 1st anniversary and every 5th.
+3. Capped at the annual budget minus what's already spent or planned this year. Nothing left → `declined`.
+
+Statuses: `open` → `awaiting_approval` → `approved` → `ordered` → `done`. Also `declined`, `skipped` and `missed`.
+
+**The agent's brief** (`get_gift_tasks`, `gifts brief`) contains:
+- who the gift is for and the occasion
+- the date and days left
+- the budget
+- wishes, likes and things to avoid, each with its source
+- sizes, and gifts given before
+- the agent's gift-card balances and account (3i)
+
+There's no address in it.
+
+**Options and ranking** (`propose_gift_options`, `gifts propose`). Up to 20 options, each with `title, merchant, price`, plus optional `category, url, product_id, eta_days, rating, popularity, digital`. Without options, the popular-items catalog (`gifts catalog`) is ranked instead. Each option gets a score from 0 to 1:
+
+| Factor | Weight | |
+|---|---|---|
+| Fits the person | 0.45 | best overlap with a like or wish, × the source weight (likes count 0.8 as much as wishes) |
+| Budget | 0.2 | 1.0 at 60–100% of the budget; less if it looks like an afterthought |
+| Arrives in time | 0.1 | |
+| Ratings and popularity | 0.15 | |
+| Money already set aside | 0.1 | a linked gift card for that store covers it |
+
+These problems rule an option out:
+- `over_budget`
+- `disliked` (half or more of a dislike's words)
+- `arrives_late` (`eta_days` later than one day before the date; digital gifts always arrive in time)
+- `already_given` (80%+ word overlap with a past gift)
+- `untrusted_merchant`
+
+A suspicious store halves the quality factor. Options scoring under 0.35 aren't suggested. The top five are kept as the shortlist. If nothing usable is left and an option failed only on budget, earnest suggests raising this gift's budget (`gifts budget PLAN AMOUNT`; only you can).
+
+**Putting a gift forward.** The best usable option becomes a spend request (2) under a per-plan gift mandate (`mode: gift`, `task_type: gift_shopping`, `secrecy: true`, deadline = the date, `ship_to: recipient` when there's an address).
+
+The mandate's `approval` is `auto` only when all of these hold:
+- policy `auto_buy` is on
+- the person has an `auto_buy_max`
+- the price is within it
+
+Otherwise it's `always`, so the request reaches you through the usual approval links, notifications and `earnest pending`. Even when authorized, the request still goes through every rule: tier caps, merchant checks and the agent's account (3i). Anything those escalate still comes to you. An option earnest denies is skipped for the next usable one.
+
+**Approving.** `gifts approve PLAN` approves the suggestion. `--option N` picks another shortlisted option: the earlier request is withdrawn (a user denial, which costs the agent nothing) and the new one is approved as your decision. Approving or denying through `earnest approve` / `deny` or an approval link updates the plan too. If the agent's account can't cover the gift, approval fails until you top up; the plan keeps the request and says why.
+
+**Buying.** For an approved plan, the agent gets:
+- the item, the store and the price
+- the payment (a card or the account source)
+- `buy_before`, the card's expiry
+- the address, or you when there's none
+- `order_by`, the date minus delivery time minus one day
+- a gift message, and a reminder to keep it secret
+
+It reports `gift_ordered`.
+
+**Feedback.** `gifts feedback PLAN loved|liked|returned|disliked`:
+- records the gift as a `like` or `dislike` with source `feedback`
+- reports your verdict on the purchase (accepted / rejected) for the agent's trust, if you hadn't already
+
+Each approved gift goes into the person's gift history, so it isn't given again.
+
+### 3l. Purchase evaluation
+
+A weighted rubric and a net-value check let a purchase be judged on numbers, and let completely different purchases be compared side by side. The agent estimates; you review afterwards; the gap shows how well the agent judges value.
+
+**Inputs** (`evaluation` on a spend request; all optional):
+- `lifespan_months` and `uses_per_month`, or `total_uses`
+- `hours_saved_per_year`
+- `solves` (1–10: how well it solves a specific problem) and `core` (a core, frequent function, or a nice-to-have)
+- `benefits` (`stress`, `health`, `skill`, `social`, `comfort`: 0–3 each)
+- `resale_value` and `added_value_usd` (dollars over a year)
+- `scores`: direct 1–10 scores that override the inputs for a metric
+
+**Metrics**, each 1–10 (`h` = your hourly value, `p` = price):
+
+| Metric | Score |
+|---|---|
+| `price`: cost efficiency | cost per use `p / uses` as a share of `h`: 1% → 10, 10% → 7, 100% → 4, 10× → 1 (`10 − 3·log10(share / 1%)`). Then ±10 per 100% below or above the market price (the median at verified stores, else the mandate's `benchmark_price`), capped at ±2. With no use estimate, only the market: `5.5 ± 10 × difference` |
+| `time_saved`: opportunity cost | `r = hours × h / p`: `1 + 6r` up to `r = 1` (pays for itself = 7), then `7 + 3(r − 1)` up to 10 at `r = 2` |
+| `utility`: functional necessity | the mean of frequency (`2 + 8·ln(1 + uses_per_month) / ln 31`: daily = 10) and `solves`, then +1 if `core`, −1 if not |
+| `added_value`: intangible and secondary | `1 + 1.5 × Σ benefit levels` (max +6), +1 when two or more areas benefit, `+4 × resale / p` (max 2), `+2 × added_value_usd / p` (max 2) |
+
+All scores are clamped to 1–10. Metrics with no inputs are left out and the others' weights scaled up. `coverage` is the share of weight backed by inputs.
+
+**Weights** add up to 100. Goals set them:
+
+| Goal | price | time_saved | utility | added_value |
+|---|---|---|---|---|
+| `balanced` (default) | 30 | 25 | 30 | 15 |
+| `save_money` | 40 | 20 | 25 | 15 |
+| `save_time` | 20 | 40 | 25 | 15 |
+| `wellbeing` | 20 | 20 | 25 | 35 |
+
+Custom weights are also allowed. The total is `Σ score × weight / Σ weight`. The rubric's own example (8, 9, 7, 6 at 30/25/30/15) totals 7.65.
+
+**Net value** over one year: `hours saved × h + added_value_usd + resale_value − price`. It's checked for purchases at or above `net_check_over` (default $100).
+
+**Policy** (`earnest eval policy`):
+- the goal or weights
+- `threshold` (default 7.5)
+- `hourly_value` (default $30)
+- `gate` (default off)
+- `net_check_over`
+
+A purchase **passes** when coverage is at least 50%, the total is at least the threshold, and a checked net value isn't negative.
+
+**Gate.** With the gate on, a request escalates (check 9c) with:
+- `eval:missing`: no estimate
+- `eval:incomplete:<coverage>`: under 50% of the weight backed by inputs
+- `eval:below_threshold:<total><threshold>`
+- `eval:negative_net_value:<n>`
+
+These are never violations: the agent made a case and you decide. Gift mandates (judged by the gift rubric, 3k) and standing restocks (pre-approved) aren't gated. With the gate off, purchases are still scored. Every decision with an estimate carries an `evaluation` block (`total`, `threshold`, `passes`, `coverage`, `net_value`, `scores`).
+
+**Review.** After using the purchase, `earnest eval review <request_id>` takes the same inputs and scores what it was really worth with your current policy. It's compared with the estimate: `total_gap`, per-metric gaps, net-value gap, and a verdict (`overrated` at +1 or more, `underrated` at −1 or less, otherwise `about right`). Only the first review of a purchase counts for trust: a gap of 2.5 or more is `eval_overclaim` (−2), within 1 point is `eval_calibrated` (+1).
+
+**Agent report** (`earnest eval agent`) covers a period (default 365 days):
+- purchases, spend, how many were evaluated and reviewed
+- average estimated and reviewed scores
+- how many met the threshold (judged on the review when there is one)
+- estimated and reviewed net value
+- estimate bias overall and per metric
+- purchases kept and sent back, and unevaluated purchases
+- a grade: A ≥ 8.5, B ≥ 7.5, C ≥ 6.5, D ≥ 5, otherwise F, one letter lower when it overrates by 1.5+ points
+- a one-line summary, e.g. "Grade B: 8 of 10 purchases met your 7.5 bar, net value +$1,240 a year; it overrates purchases by 1.2 points, most on time saved (+2.3)"
+
+`evaluate_purchase` (MCP) and `earnest eval score` score a purchase without asking to buy anything.
+
 ## 4. Scoring
 
 | Event | Points |
@@ -171,6 +377,8 @@ A household groups users as `adult` or `child`:
 | Efficiency (accepted only, non-gift, with `benchmark_price`) | `clamp(4 × saving × price_sensitivity, −3, +3)` where `saving = (benchmark − amount) / benchmark` |
 | Budget fit (accepted gift with `budget.min`, amount in [min, max]) | +1 |
 | Timeliness (accepted) | on time: `+1 × (1 − price_sensitivity)`; late: `−2 × (1 − price_sensitivity)` |
+| Shadow match (3j): a shadow proposal you then bought yourself | +1, up to 15 in total per task type |
+| Value estimate (3l), on your first review of a purchase | within 1 point: +1; overrated by 2.5+: −2 |
 
 Design notes:
 - **Rise slowly, fall fast.** A good purchase earns roughly +5 to +8 with its outcome; one violation costs −10.
